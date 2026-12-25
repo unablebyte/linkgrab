@@ -20,6 +20,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -219,12 +220,19 @@ fun App(initialUrl: String, openTab: Int) {
                     containerColor = Bg,
                     snackbarHost = { SnackbarHost(snackbarHost) },
                     bottomBar = {
-                        NavigationBar(containerColor = CardBg) {
+                        NavigationBar(containerColor = CardBg, tonalElevation = 0.dp) {
+                            val navColors = NavigationBarItemDefaults.colors(
+                                selectedIconColor = Primary,
+                                selectedTextColor = Ink,
+                                unselectedIconColor = Muted,
+                                unselectedTextColor = Muted,
+                                indicatorColor = ChipBg
+                            )
                             val running = state.tasks.count { it.status == TaskStatus.RUNNING }
                             NavigationBarItem(
                                 selected = state.tab == 0, onClick = { state.tab = 0 },
                                 icon = { Icon(Icons.Filled.Link, contentDescription = "链接提取") },
-                                label = { Text("链接提取") }
+                                label = { Text("链接提取") }, colors = navColors
                             )
                             NavigationBarItem(
                                 selected = state.tab == 1, onClick = { state.tab = 1 },
@@ -235,12 +243,12 @@ fun App(initialUrl: String, openTab: Int) {
                                         Icon(Icons.Filled.Download, contentDescription = "下载管理")
                                     }
                                 },
-                                label = { Text("下载管理") }
+                                label = { Text("下载管理") }, colors = navColors
                             )
                             NavigationBarItem(
                                 selected = state.tab == 2, onClick = { state.tab = 2 },
                                 icon = { Icon(Icons.Filled.Settings, contentDescription = "设置") },
-                                label = { Text("设置") }
+                                label = { Text("设置") }, colors = navColors
                             )
                         }
                     }
@@ -262,7 +270,7 @@ fun App(initialUrl: String, openTab: Int) {
 private fun SectionCard(content: @Composable ColumnScope.() -> Unit) {
     Card(
         Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
+        shape = RoundedCornerShape(18.dp),
         colors = CardDefaults.cardColors(containerColor = CardBg),
         elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
     ) {
@@ -539,6 +547,37 @@ fun TaskCard(state: AppState, task: DownloadTask, scope: CoroutineScope) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun EmptyHintCard(state: AppState) {
+    SectionCard {
+        Text("支持的平台", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = Ink)
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            PLATFORMS.forEach { def ->
+                val loggedIn = state.loginStates[def.key] == true
+                Box(
+                    Modifier.clip(RoundedCornerShape(50))
+                        .background(if (loggedIn) SuccessBg else ChipBg)
+                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                ) {
+                    Text(
+                        if (loggedIn) def.label + " · 已登录" else def.label,
+                        fontSize = 12.sp,
+                        color = if (loggedIn) SuccessInk else Primary
+                    )
+                }
+            }
+        }
+        Text(
+            "用法：在平台里点分享复制链接，回来粘贴解析，勾选要的版本下载。整段分享文字可以直接粘，链接会自动识别；也可以从其他 APP 分享到抓链接。",
+            fontSize = 12.sp, lineHeight = 18.sp, color = Muted
+        )
+    }
+}
+
 @Composable
 fun ParseTab(state: AppState, scope: CoroutineScope) {
     val clipboard = LocalClipboardManager.current
@@ -550,21 +589,21 @@ fun ParseTab(state: AppState, scope: CoroutineScope) {
     Column(Modifier.fillMaxSize()) {
         Column(
             Modifier.weight(1f).verticalScroll(rememberScrollState())
-                .statusBarsPadding()
-                .padding(horizontal = 16.dp, vertical = 12.dp),
+                .padding(horizontal = 16.dp)
+                .padding(top = 6.dp, bottom = 16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text("媒体提取", fontSize = 24.sp, fontWeight = FontWeight.Bold, color = Ink)
-                Text("粘贴分享链接，提取其中的视频、图片和音频", fontSize = 13.sp, color = Muted)
+                Text("媒体提取", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Ink)
+                Text("粘贴分享链接，提取其中的视频、图片和音频", fontSize = 13.sp, lineHeight = 18.sp, color = Muted)
             }
             Box(
-                Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(InfoBg)
-                    .padding(horizontal = 12.dp, vertical = 10.dp)
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(InfoBg)
+                    .padding(horizontal = 14.dp, vertical = 12.dp)
             ) {
                 Text(
                     "本地解析，不经第三方服务器。未登录能提的直接提；需要登录的内容去设置页登录对应平台，cookie 只存在本机。",
-                    fontSize = 12.sp, color = Primary
+                    fontSize = 12.sp, lineHeight = 18.sp, color = Primary
                 )
             }
             if (state.engineError.isNotBlank()) {
@@ -582,7 +621,7 @@ fun ParseTab(state: AppState, scope: CoroutineScope) {
                 OutlinedTextField(
                     value = state.url, onValueChange = { state.url = it },
                     placeholder = { Text("粘贴或输入分享文字") },
-                    modifier = Modifier.fillMaxWidth(), minLines = 2,
+                    modifier = Modifier.fillMaxWidth(), minLines = 2, maxLines = 4,
                     shape = RoundedCornerShape(12.dp)
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -614,6 +653,10 @@ fun ParseTab(state: AppState, scope: CoroutineScope) {
                         shape = RoundedCornerShape(12.dp)
                     ) { Text("清空") }
                 }
+            }
+
+            if (state.parsed == null && !state.parsing && state.tasks.isEmpty()) {
+                EmptyHintCard(state)
             }
 
             if (state.parsing) {
@@ -1062,11 +1105,12 @@ fun HistoryTab(state: AppState, scope: CoroutineScope) {
     }
 
     Column(
-        Modifier.fillMaxSize().statusBarsPadding()
-            .padding(horizontal = 16.dp, vertical = 12.dp),
+        Modifier.fillMaxSize()
+            .padding(horizontal = 16.dp)
+            .padding(top = 6.dp, bottom = 8.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        Text("下载管理", fontSize = 24.sp, fontWeight = FontWeight.Bold, color = Ink)
+        Text("下载管理", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Ink)
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
                 "Download/抓链接 · ${files.size} 个文件",
@@ -1090,13 +1134,19 @@ fun HistoryTab(state: AppState, scope: CoroutineScope) {
             }
             if (files.isEmpty()) {
                 item {
-                    Text("还没有下载，去链接提取解析一条试试", color = Muted, fontSize = 14.sp)
+                    SectionCard {
+                        Text("还没有下载", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = Ink)
+                        Text(
+                            "去链接提取粘贴一条分享链接，解析后勾选版本下载，文件会保存在 Download/抓链接，点开就能在 APP 里播放。",
+                            fontSize = 12.sp, lineHeight = 18.sp, color = Muted
+                        )
+                    }
                 }
             }
             items(files, key = { it.absolutePath }) { f ->
                 Card(
                     Modifier.fillMaxWidth().clickable { state.viewing = f },
-                    shape = RoundedCornerShape(16.dp),
+                    shape = RoundedCornerShape(18.dp),
                     colors = CardDefaults.cardColors(containerColor = CardBg),
                     elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
                 ) {
@@ -1172,22 +1222,26 @@ fun SettingsTab(state: AppState) {
     val context = LocalContext.current
     LaunchedEffect(Unit) { state.refreshLoginStates(context) }
     Column(
-        Modifier.fillMaxSize().statusBarsPadding()
+        Modifier.fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp, vertical = 12.dp),
+            .padding(horizontal = 16.dp)
+            .padding(top = 6.dp, bottom = 16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Text("设置", fontSize = 24.sp, fontWeight = FontWeight.Bold, color = Ink)
+        Text("设置", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Ink)
 
         SectionCard {
             Text("平台登录", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = Ink)
             Text(
                 "登录后能提取需要登录的内容。登录在平台官方页面完成，cookie 只存在本机 APP 私有目录，只传给本机解析引擎，不上传任何服务器。退出即清除本机 cookie。",
-                fontSize = 12.sp, color = Muted
+                fontSize = 12.sp, lineHeight = 18.sp, color = Muted
             )
             PLATFORMS.forEachIndexed { i, def ->
                 val loggedIn = state.loginStates[def.key] == true
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    Modifier.padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     Column(Modifier.weight(1f)) {
                         Text(def.label, fontSize = 15.sp, fontWeight = FontWeight.Medium, color = Ink)
                         Text(
@@ -1216,7 +1270,7 @@ fun SettingsTab(state: AppState) {
             Text("下载速度", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = Ink)
             Text(
                 "并发连接数，越大越快，网络差时调小。分片视频和单文件直链都按这个数并行下载。",
-                fontSize = 12.sp, color = Muted
+                fontSize = 12.sp, lineHeight = 18.sp, color = Muted
             )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 listOf(4, 8, 16).forEach { n ->
@@ -1252,7 +1306,7 @@ fun SettingsTab(state: AppState) {
         SectionCard {
             Text("关于", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = Ink)
             Text(
-                "抓链接 5.0 · 粘贴分享链接，提取视频、图片和音频。未登录能提的直接提，需要登录的内容登录对应平台后提取。仅供个人保存自己有权访问的内容。",
+                "抓链接 1.0.6 · 粘贴分享链接，提取视频、图片和音频。未登录能提的直接提，需要登录的内容登录对应平台后提取。仅供个人保存自己有权访问的内容。",
                 fontSize = 13.sp, color = Muted
             )
         }

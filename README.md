@@ -2,6 +2,12 @@
 
 自用安卓链接资源抓取 APP：粘贴或分享链接，先解析出链接里可下载的内容，勾选后再下载到 Download/抓链接。
 
+## 1.0.6
+
+- UI 优化：修顶部留白过高（状态栏内边距重复计算），三页标题贴近状态栏下方；标题字号、卡片圆角、间距节奏统一，说明文字行高放宽
+- 链接提取页空状态加支持平台标签（已登录的平台绿色标注）和用法提示，不再大片空白；下载管理空状态改卡片说明
+- 底部导航选中态配色与 APP 主色统一；设置页关于里的版本号更正
+
 ## 1.0.5
 
 - 版本号收敛为 1.0.x 小步进（此前误用 2.0 到 5.0 大跳，已更正对应关系）；以后小修加末位，功能大改才加中间位
@@ -47,6 +53,12 @@
 # LinkGrab
 
 Personal Android link media grabber: paste or share a link, parse what is downloadable inside it, pick items, then download to Download/抓链接.
+
+## Version 1.0.6
+
+- UI polish: fixed excessive top whitespace (status-bar inset was counted twice) on all three tabs; unified title sizes, card corner radius and spacing rhythm, roomier line height for explanatory text
+- Extract tab empty state now shows supported-platform chips (signed-in platforms marked green) and a usage hint instead of blank space; Downloads empty state is a proper card
+- Bottom navigation selection colors match the app palette; fixed the version shown in Settings About
 
 ## Version 1.0.5
 
