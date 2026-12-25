@@ -2,6 +2,15 @@
 
 自用安卓链接资源抓取 APP：粘贴或分享链接，先解析出链接里可下载的内容，勾选后再下载到 Download/抓链接。
 
+## 第三版（3.0）
+
+- 界面重做：标题加副标题、链接输入卡片、已识别链接卡、解析成功状态条、作品概览卡、资源分组卡片加推荐标记、底部导航（链接提取 / 下载管理 / 设置）；修复标题栏与状态栏重叠
+- 预览：视频可点预览播放、音频可试听（平台临时流，带过期提示）
+- 音频补回：音频单独成组，输出 M4A；修复 X 等平台纯音频轨被误判导致音频组丢失的问题
+- 清除按钮：一键清链接和解析结果
+- 封面兜底：源封面为纯色图或加载失败时显示占位，不再一块黑
+- 大小估算：无 filesize 时用码率乘时长估算，不再显示大小未知
+
 ## 第二版（2.0）
 
 - 先解析后下载：解析结果页展示封面预览、标题、平台、作者、时长，视频各清晰度、音频 MP3、封面图、图集图片分别列出并显示大小估算，勾选哪项下哪项，默认勾最高画质
@@ -21,6 +30,15 @@
 # LinkGrab
 
 Personal Android link media grabber: paste or share a link, parse what is downloadable inside it, pick items, then download to Download/抓链接.
+
+## Version 3.0
+
+- UI rework: title with subtitle, link input card, recognized-link card, parse-success banner, work overview card, grouped resource cards with recommendation badges, bottom navigation (Extract / Downloads / Settings); fixed title overlapping the status bar
+- Preview: tap to preview video or audition audio via the platform's temporary stream, with an expiry note
+- Audio restored: audio is its own group, exported as M4A; fixed audio-only tracks on X and similar sites being misclassified and dropped
+- Clear button: one tap clears the link and parse result
+- Cover fallback: placeholder instead of a black box when the source cover is a solid-color image or fails to load
+- Size estimates: bitrate times duration when no filesize is provided
 
 ## Version 2.0
 
