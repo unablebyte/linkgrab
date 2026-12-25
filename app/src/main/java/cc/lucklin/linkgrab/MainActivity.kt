@@ -1,11 +1,18 @@
 package cc.lucklin.linkgrab
 
+import android.Manifest
+import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
-import android.os.Environment
+import android.webkit.CookieManager
+import android.webkit.WebChromeClient
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -34,6 +41,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.media3.common.MediaItem
 import androidx.media3.datasource.DefaultHttpDataSource
@@ -44,15 +53,12 @@ import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import kotlinx.coroutines.*
-import org.json.JSONObject
 import java.io.File
-import java.net.HttpURLConnection
-import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
 
-// 设计方向：排版可读。深蓝标题、石板蓝主色、浅灰紫底、白色圆角卡片、绿色成功条。
 private val Ink = Color(0xFF182B46)
 private val Primary = Color(0xFF46598C)
 private val Bg = Color(0xFFF4F5FA)
@@ -76,321 +82,150 @@ private val AppColors = lightColorScheme(
 
 class MainActivity : ComponentActivity() {
     private var sharedText by mutableStateOf("")
+    private var openTab by mutableIntStateOf(-1)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         sharedText = extractUrl(intent?.getStringExtra(Intent.EXTRA_TEXT) ?: "")
-        setContent { App(sharedText) }
+        openTab = intent?.getIntExtra("open_tab", -1) ?: -1
+        if (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            ActivityCompat.requestPermissions(
+                this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1
+            )
+        }
+        setContent { App(sharedText, openTab) }
     }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        sharedText = extractUrl(intent.getStringExtra(Intent.EXTRA_TEXT) ?: "")
+        val text = extractUrl(intent.getStringExtra(Intent.EXTRA_TEXT) ?: "")
+        if (text.isNotBlank()) sharedText = text
+        openTab = intent.getIntExtra("open_tab", -1)
     }
 }
 
-fun extractUrl(text: String): String {
-    val m = Regex("""https?://[^\s，。；、）)】"']+""").find(text)
-    return m?.value?.trimEnd('.', ',') ?: text.trim()
+enum class TaskStatus { RUNNING, DONE, FAILED, CANCELLED }
+
+class DownloadTask(val title: String, val kindLabel: String) {
+    val id: String = UUID.randomUUID().toString()
+    val processId: String = "dl-$id"
+    var progress by mutableFloatStateOf(0f) // 0..1，-1 表示未知总量
+    var detail by mutableStateOf("准备中…")
+    var status by mutableStateOf(TaskStatus.RUNNING)
+    @Volatile var cancelled = false
+    var job: Job? = null
 }
 
-fun platformOf(url: String): String = when {
-    "douyin.com" in url -> "抖音"
-    "xiaohongshu.com" in url || "xhslink.com" in url -> "小红书"
-    "bilibili.com" in url || "b23.tv" in url -> "B站"
-    "x.com" in url || "twitter.com" in url -> "X / Twitter"
-    "youtube.com" in url || "youtu.be" in url -> "YouTube"
-    "tiktok.com" in url -> "TikTok"
-    "instagram.com" in url -> "Instagram"
-    "kuaishou.com" in url -> "快手"
-    "weibo.com" in url -> "微博"
-    url.isBlank() -> ""
-    else -> "其他站点"
-}
+/**
+ * 顶层常驻状态：切页面只换显示，不销毁这里的数据。
+ * 解析结果、输入链接、勾选、下载任务、登录状态全挂在这里。
+ */
+class AppState {
+    var tab by mutableIntStateOf(0)
+    var engineReady by mutableStateOf(false)
+    var engineError by mutableStateOf("")
+    var url by mutableStateOf("")
+    var parsing by mutableStateOf(false)
+    var parsed by mutableStateOf<Parsed?>(null)
+    var selected by mutableStateOf<Set<String>>(emptySet())
+    var status by mutableStateOf("")
+    var statusIsError by mutableStateOf(false)
+    var failedPlatform by mutableStateOf<PlatformDef?>(null)
+    var coverBmp by mutableStateOf<Bitmap?>(null)
+    var coverBlack by mutableStateOf(false)
+    var showFullLink by mutableStateOf(false)
+    var showDetail by mutableStateOf(false)
+    var viewing by mutableStateOf<File?>(null)
+    var loginPlatform by mutableStateOf<PlatformDef?>(null)
+    var filesVersion by mutableIntStateOf(0)
+    val tasks = mutableStateListOf<DownloadTask>()
+    val loginStates = mutableStateMapOf<String, Boolean>()
+    var snack by mutableStateOf<Pair<Long, String>?>(null)
 
-fun domainOf(url: String): String =
-    runCatching { URL(url).host.removePrefix("www.") }.getOrDefault("")
-
-fun fmtSize(bytes: Long?): String {
-    if (bytes == null || bytes <= 0) return "大小未知"
-    val mb = bytes / 1048576.0
-    return if (mb >= 1024) String.format(Locale.US, "%.2f GB", mb / 1024)
-    else if (mb >= 1) String.format(Locale.US, "%.1f MB", mb)
-    else "${bytes / 1024} KB"
-}
-
-fun fmtDur(sec: Long): String {
-    if (sec <= 0) return ""
-    val h = sec / 3600; val m = (sec % 3600) / 60; val s = sec % 60
-    return if (h > 0) "%d:%02d:%02d".format(h, m, s) else "%d:%02d".format(m, s)
-}
-
-enum class Kind(val label: String) { VIDEO("视频"), AUDIO("音频"), COVER("封面图"), IMAGE("图片") }
-
-data class ResItem(
-    val id: String,
-    val kind: Kind,
-    val title: String,
-    val detail: String,
-    val sizeBytes: Long?,
-    val formatSelector: String? = null,
-    val directUrl: String? = null,
-    val audioExtract: Boolean = false,
-    val fileTag: String = id,
-    val previewUrl: String? = null,
-    val previewHeaders: Map<String, String> = emptyMap(),
-    val recommended: Boolean = false
-)
-
-data class Parsed(
-    val url: String,
-    val title: String,
-    val platform: String,
-    val durationSec: Long,
-    val uploader: String,
-    val coverUrl: String?,
-    val items: List<ResItem>
-)
-
-private fun codecOf(f: JSONObject, key: String): String? {
-    val v = f.optString(key, "").trim()
-    return if (v.isBlank() || v == "none" || v == "null") null else v
-}
-
-private fun headersOf(f: JSONObject): Map<String, String> {
-    val h = f.optJSONObject("http_headers") ?: return emptyMap()
-    val out = mutableMapOf<String, String>()
-    h.keys().forEach { k -> out[k] = h.optString(k) }
-    return out
-}
-
-private fun sizeOf(f: JSONObject, durationSec: Long): Long? {
-    val fs = f.optLong("filesize", 0)
-    if (fs > 0) return fs
-    val approx = f.optLong("filesize_approx", 0)
-    if (approx > 0) return approx
-    val tbr = f.optDouble("tbr", 0.0) // kbps
-    if (tbr > 0 && durationSec > 0) return (tbr * 1000 / 8 * durationSec).toLong()
-    return null
-}
-
-fun parseJson(url: String, jsonText: String): Parsed {
-    val root = JSONObject(jsonText)
-    val title = root.optString("title").ifBlank { "未命名" }
-    val duration = root.optLong("duration", 0)
-    val uploader = root.optString("uploader").ifBlank { root.optString("channel") }
-    val items = mutableListOf<ResItem>()
-
-    var cover: String? = root.optString("thumbnail").ifBlank { null }
-    val thumbs = root.optJSONArray("thumbnails")
-    var bestW = 0
-    if (thumbs != null) for (i in 0 until thumbs.length()) {
-        val t = thumbs.optJSONObject(i) ?: continue
-        val w = t.optInt("width", 0)
-        val u = t.optString("url")
-        if (u.isNotBlank() && w >= bestW) { bestW = w; cover = u }
+    fun showSnack(message: String) {
+        snack = System.currentTimeMillis() to message
     }
 
-    val formats = root.optJSONArray("formats")
-    val videoByHeight = linkedMapOf<Int, JSONObject>()
-    var bestAudio: JSONObject? = null
-    var bestAudioBr = -1.0
-    if (formats != null) for (i in 0 until formats.length()) {
-        val f = formats.optJSONObject(i) ?: continue
-        val vcodec = codecOf(f, "vcodec")
-        val acodec = codecOf(f, "acodec")
-        val height = f.optInt("height", 0)
-        val fid = f.optString("format_id")
-        val isAudioOnly = fid.contains("audio", ignoreCase = true) ||
-            (vcodec == null && height == 0 && (acodec != null || f.optDouble("abr", 0.0) > 0))
-        when {
-            isAudioOnly -> {
-                val br = f.optDouble("abr", f.optDouble("tbr", 0.0))
-                if (br > bestAudioBr) { bestAudioBr = br; bestAudio = f }
-            }
-            height > 0 -> {
-                val cur = videoByHeight[height]
-                fun score(x: JSONObject): Int {
-                    var s = 0
-                    if (x.optString("ext") == "mp4") s += 4
-                    if (x.optLong("filesize_approx", 0) > 0 || x.optLong("filesize", 0) > 0) s += 4
-                    if (codecOf(x, "acodec") != null) s += 2
-                    if (!x.optString("format_id").startsWith("hls")) s += 2
-                    s += (x.optDouble("tbr", 0.0) / 1000).toInt().coerceAtMost(3)
-                    return s
-                }
-                if (cur == null || score(f) > score(cur)) videoByHeight[height] = f
-            }
-        }
+    fun refreshLoginStates(context: Context) {
+        PLATFORMS.forEach { loginStates[it.key] = CookieStore.isLoggedIn(context, it) }
     }
 
-    val audioSize = bestAudio?.let { sizeOf(it, duration) }
-    val heights = videoByHeight.entries.sortedByDescending { it.key }
-    heights.forEachIndexed { idx, (height, f) ->
-        val fid = f.optString("format_id")
-        // X 的 http 格式 acodec 为空但实际音视频合并；hls 视频轨才需要合并音频
-        val needsMerge = codecOf(f, "acodec") == null && fid.startsWith("hls")
-        var size = sizeOf(f, duration)
-        if (needsMerge && size != null && audioSize != null) size += audioSize
-        val fps = f.optInt("fps", 0)
-        items += ResItem(
-            id = "v$height", kind = Kind.VIDEO,
-            title = "${height}p" + if (fps > 30) " ${fps}fps" else "",
-            detail = "${f.optString("ext").uppercase()} · 视频+音频" +
-                (codecOf(f, "vcodec")?.let { " · ${it.substringBefore('.')}" } ?: ""),
-            sizeBytes = size,
-            formatSelector = if (needsMerge) "$fid+ba/b" else fid,
-            fileTag = "${height}p",
-            previewUrl = f.optString("url").ifBlank { null },
-            previewHeaders = headersOf(f),
-            recommended = idx == 0
-        )
+    /** 清空只清输入和当前解析结果，下载任务、历史、登录状态一概不动。 */
+    fun clearInput() {
+        url = ""
+        parsed = null
+        selected = emptySet()
+        status = ""
+        statusIsError = false
+        failedPlatform = null
+        coverBmp = null
+        coverBlack = false
+        showFullLink = false
+        showDetail = false
+        showSnack("已清空链接和解析结果，下载记录还在")
     }
-
-    // 音频组：有纯音频轨用它，没有就从最佳视频里提取，永远给一项
-    if (bestAudio != null) {
-        val fid = bestAudio.optString("format_id")
-        items += ResItem(
-            id = "audio", kind = Kind.AUDIO,
-            title = "公开音频 · 最佳音轨 · 输出 M4A",
-            detail = "M4A" + if (bestAudioBr > 0) " · 约 ${bestAudioBr.toInt()}kbps" else "",
-            sizeBytes = audioSize,
-            formatSelector = fid, audioExtract = true, fileTag = "audio",
-            previewUrl = bestAudio.optString("url").ifBlank { null },
-            previewHeaders = headersOf(bestAudio),
-            recommended = true
-        )
-    } else if (heights.isNotEmpty()) {
-        val best = heights.first().value
-        items += ResItem(
-            id = "audio", kind = Kind.AUDIO,
-            title = "公开音频 · 从视频提取 · 输出 M4A",
-            detail = "M4A · 提取最佳音轨",
-            sizeBytes = null,
-            formatSelector = "ba/b", audioExtract = true, fileTag = "audio",
-            previewUrl = best.optString("url").ifBlank { null },
-            previewHeaders = headersOf(best),
-            recommended = true
-        )
-    }
-
-    if (!cover.isNullOrBlank()) {
-        items += ResItem(
-            "cover", Kind.COVER, "封面图",
-            if (bestW > 0) "宽 ${bestW}px" else "原图",
-            null, directUrl = cover, fileTag = "cover", previewUrl = cover
-        )
-    }
-
-    val entries = root.optJSONArray("entries")
-    if (entries != null && videoByHeight.isEmpty()) {
-        for (i in 0 until entries.length()) {
-            val e = entries.optJSONObject(i) ?: continue
-            val img = e.optString("url").takeIf {
-                it.isNotBlank() && Regex("""\.(jpg|jpeg|png|webp)""").containsMatchIn(it.lowercase())
-            } ?: e.optString("thumbnail").ifBlank { null }
-            if (img != null) {
-                items += ResItem(
-                    "img$i", Kind.IMAGE, "图片 ${i + 1}",
-                    e.optString("title").ifBlank { "原图" }, null,
-                    directUrl = img, fileTag = "img${i + 1}", previewUrl = img
-                )
-            }
-        }
-    }
-    if (items.none { it.kind == Kind.VIDEO || it.kind == Kind.IMAGE }) {
-        items += ResItem(
-            "best", Kind.VIDEO, "最佳画质", "自动选择", null,
-            formatSelector = "bv*+ba/b", fileTag = "best", recommended = true
-        )
-    }
-    return Parsed(url, title, platformOf(url), duration, uploader, cover, items)
-}
-
-fun downloadDir(): File = File(
-    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "抓链接"
-).apply { mkdirs() }
-
-fun listDownloads(): List<File> =
-    downloadDir().listFiles()?.filter { it.isFile }?.sortedByDescending { it.lastModified() } ?: emptyList()
-
-fun sanitize(name: String): String =
-    name.replace(Regex("""[\\/:*?"<>|]"""), "_").trim().take(60).ifBlank { "未命名" }
-
-fun downloadDirect(url: String, out: File) {
-    val conn = URL(url).openConnection() as HttpURLConnection
-    conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126 Mobile Safari/537.36")
-    conn.connectTimeout = 20000; conn.readTimeout = 60000
-    conn.inputStream.use { input -> out.outputStream().use { input.copyTo(it) } }
-}
-
-suspend fun loadBitmap(url: String): Bitmap? = withContext(Dispatchers.IO) {
-    runCatching {
-        val conn = URL(url).openConnection() as HttpURLConnection
-        conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126 Mobile Safari/537.36")
-        conn.setRequestProperty("Referer", "https://x.com/")
-        conn.connectTimeout = 15000; conn.readTimeout = 30000
-        conn.instanceFollowRedirects = true
-        conn.inputStream.use { BitmapFactory.decodeStream(it) }
-    }.getOrNull()
-}
-
-/** 源封面本身近乎纯黑时返回 true，界面改用占位图而不是一块黑。 */
-fun isNearBlack(bmp: Bitmap): Boolean {
-    val stepX = (bmp.width / 16).coerceAtLeast(1)
-    val stepY = (bmp.height / 16).coerceAtLeast(1)
-    var sum = 0L; var n = 0
-    var y = 0
-    while (y < bmp.height) {
-        var x = 0
-        while (x < bmp.width) {
-            val p = bmp.getPixel(x, y)
-            sum += ((p shr 16 and 0xFF) + (p shr 8 and 0xFF) + (p and 0xFF)) / 3
-            n++; x += stepX
-        }
-        y += stepY
-    }
-    return n > 0 && sum / n < 10
 }
 
 @Composable
-fun App(initialUrl: String) {
+fun App(initialUrl: String, openTab: Int) {
     MaterialTheme(colorScheme = AppColors) {
         val scope = rememberCoroutineScope()
         val context = LocalContext.current
-        var tab by remember { mutableIntStateOf(0) }
-        var engineReady by remember { mutableStateOf(false) }
-        var engineError by remember { mutableStateOf("") }
-        var viewing by remember { mutableStateOf<File?>(null) }
+        val state = remember { AppState() }
+        val snackbarHost = remember { SnackbarHostState() }
 
         LaunchedEffect(Unit) {
+            state.refreshLoginStates(context)
+            if (initialUrl.isNotBlank()) state.url = initialUrl
             withContext(Dispatchers.IO) {
                 runCatching {
                     YoutubeDL.getInstance().init(context)
                     FFmpeg.getInstance().init(context)
-                }.onSuccess { engineReady = true }
-                    .onFailure { engineError = it.message ?: "未知错误" }
+                }.onSuccess { state.engineReady = true }
+                    .onFailure { state.engineError = it.message ?: "未知错误" }
             }
+        }
+        LaunchedEffect(initialUrl) {
+            if (initialUrl.isNotBlank() && initialUrl != state.url) state.url = initialUrl
+        }
+        LaunchedEffect(openTab) {
+            if (openTab in 0..2) state.tab = openTab
+        }
+        LaunchedEffect(state.snack) {
+            state.snack?.let { snackbarHost.showSnackbar(it.second) }
         }
 
         Surface(Modifier.fillMaxSize(), color = Bg) {
-            if (viewing != null) {
-                ViewerScreen(viewing!!) { viewing = null }
-            } else {
-                Scaffold(
+            when {
+                state.loginPlatform != null -> LoginScreen(state, state.loginPlatform!!)
+                state.viewing != null -> ViewerScreen(state.viewing!!) { state.viewing = null }
+                else -> Scaffold(
                     containerColor = Bg,
+                    snackbarHost = { SnackbarHost(snackbarHost) },
                     bottomBar = {
                         NavigationBar(containerColor = CardBg) {
+                            val running = state.tasks.count { it.status == TaskStatus.RUNNING }
                             NavigationBarItem(
-                                selected = tab == 0, onClick = { tab = 0 },
+                                selected = state.tab == 0, onClick = { state.tab = 0 },
                                 icon = { Text("链", fontSize = 15.sp, fontWeight = FontWeight.Bold) },
                                 label = { Text("链接提取") }
                             )
                             NavigationBarItem(
-                                selected = tab == 1, onClick = { tab = 1 },
-                                icon = { Text("下", fontSize = 15.sp, fontWeight = FontWeight.Bold) },
+                                selected = state.tab == 1, onClick = { state.tab = 1 },
+                                icon = {
+                                    BadgedBox(badge = {
+                                        if (running > 0) Badge { Text("$running") }
+                                    }) {
+                                        Text("下", fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                                    }
+                                },
                                 label = { Text("下载管理") }
                             )
                             NavigationBarItem(
-                                selected = tab == 2, onClick = { tab = 2 },
+                                selected = state.tab == 2, onClick = { state.tab = 2 },
                                 icon = { Text("设", fontSize = 15.sp, fontWeight = FontWeight.Bold) },
                                 label = { Text("设置") }
                             )
@@ -398,10 +233,10 @@ fun App(initialUrl: String) {
                     }
                 ) { padding ->
                     Box(Modifier.fillMaxSize().padding(padding)) {
-                        when (tab) {
-                            0 -> ParseTab(initialUrl, engineReady, engineError, scope)
-                            1 -> HistoryTab(onOpen = { viewing = it })
-                            else -> SettingsTab(engineReady, engineError)
+                        when (state.tab) {
+                            0 -> ParseTab(state, scope)
+                            1 -> HistoryTab(state)
+                            else -> SettingsTab(state)
                         }
                     }
                 }
@@ -430,113 +265,213 @@ private fun RecommendChip() {
     ) { Text("推荐", fontSize = 11.sp, color = Primary, fontWeight = FontWeight.Medium) }
 }
 
-@Composable
-fun ParseTab(initialUrl: String, engineReady: Boolean, engineError: String, scope: CoroutineScope) {
-    val clipboard = LocalClipboardManager.current
-    var url by remember { mutableStateOf(initialUrl) }
-    LaunchedEffect(initialUrl) { if (initialUrl.isNotBlank()) url = initialUrl }
-    var parsing by remember { mutableStateOf(false) }
-    var parsed by remember { mutableStateOf<Parsed?>(null) }
-    var selected by remember { mutableStateOf<Set<String>>(emptySet()) }
-    var status by remember { mutableStateOf("") }
-    var progress by remember { mutableStateOf(-1f) }
-    var downloading by remember { mutableStateOf(false) }
-    var coverBmp by remember { mutableStateOf<Bitmap?>(null) }
-    var coverBlack by remember { mutableStateOf(false) }
-    var previewItem by remember { mutableStateOf<ResItem?>(null) }
-    var showFullLink by remember { mutableStateOf(false) }
-    var showDetail by remember { mutableStateOf(false) }
-
-    fun clearAll() {
-        url = ""; parsed = null; selected = emptySet(); status = ""
-        coverBmp = null; coverBlack = false; progress = -1f
-        showFullLink = false; showDetail = false
+private fun parseLink(state: AppState, context: Context, scope: CoroutineScope) {
+    val target = extractUrl(state.url)
+    if (!target.startsWith("http")) {
+        state.status = "没识别到链接，先粘贴一条"
+        state.statusIsError = true
+        return
     }
-
-    fun parse() {
-        val target = extractUrl(url)
-        if (!target.startsWith("http")) { status = "没识别到链接，先粘贴一条"; return }
-        parsing = true; parsed = null; coverBmp = null; coverBlack = false
-        status = "正在解析链接内容…"
-        scope.launch(Dispatchers.IO) {
-            try {
-                val req = YoutubeDLRequest(target)
-                req.addOption("--dump-json")
-                req.addOption("--no-playlist")
-                req.addOption("--no-warnings")
-                val resp = YoutubeDL.getInstance().execute(req, "parse", null)
-                val p = parseJson(target, resp.out)
+    val def = platformDefOf(target)
+    state.parsing = true
+    state.parsed = null
+    state.coverBmp = null
+    state.coverBlack = false
+    state.failedPlatform = null
+    state.status = "正在解析链接内容…"
+    state.statusIsError = false
+    scope.launch(Dispatchers.IO) {
+        try {
+            val req = YoutubeDLRequest(target)
+            req.addOption("--dump-json")
+            req.addOption("--no-playlist")
+            req.addOption("--no-warnings")
+            CookieStore.cookieFileFor(context, target)?.let {
+                req.addOption("--cookies", it.absolutePath)
+            }
+            val resp = YoutubeDL.getInstance().execute(req, "parse-${UUID.randomUUID()}", null)
+            val p = parseJson(target, resp.out)
+            withContext(Dispatchers.Main) {
+                state.parsed = p
+                val firstVideo = p.items.firstOrNull { it.kind == Kind.VIDEO }
+                state.selected = setOfNotNull(
+                    firstVideo?.id ?: p.items.firstOrNull { it.kind == Kind.IMAGE }?.id
+                )
+                state.status = ""
+                state.parsing = false
+            }
+            p.coverUrl?.let { c ->
+                val bmp = loadBitmap(c)
                 withContext(Dispatchers.Main) {
-                    parsed = p
-                    val firstVideo = p.items.firstOrNull { it.kind == Kind.VIDEO }
-                    selected = setOfNotNull(
-                        firstVideo?.id ?: p.items.firstOrNull { it.kind == Kind.IMAGE }?.id
-                    )
-                    status = ""
-                    parsing = false
+                    if (bmp != null && !isNearBlack(bmp)) state.coverBmp = bmp
+                    else state.coverBlack = true
                 }
-                p.coverUrl?.let { c ->
-                    val bmp = loadBitmap(c)
-                    withContext(Dispatchers.Main) {
-                        if (bmp != null && !isNearBlack(bmp)) coverBmp = bmp else coverBlack = true
+            }
+        } catch (e: Exception) {
+            val loggedIn = def?.let { CookieStore.isLoggedIn(context, it) } ?: false
+            val friendly = friendlyError(e.message, def?.label ?: "该平台", loggedIn)
+            withContext(Dispatchers.Main) {
+                state.status = friendly.message
+                state.statusIsError = true
+                state.failedPlatform = if (friendly.needsLogin) def else null
+                state.parsing = false
+            }
+        }
+    }
+}
+
+private val SPEED_REGEX = Regex("""at\s+([\d.]+\s*[KMGT]?i?B/s)""")
+private val ETA_REGEX = Regex("""ETA\s+([\d:]+)""")
+
+private fun startDownloads(
+    state: AppState,
+    context: Context,
+    scope: CoroutineScope,
+    chosen: List<ResItem>
+) {
+    val p = state.parsed ?: return
+    if (chosen.isEmpty()) {
+        state.showSnack("先勾选至少一项再下载")
+        return
+    }
+    for (item in chosen) {
+        val task = DownloadTask("${item.kind.label} ${item.title}", item.kind.label)
+        state.tasks.add(0, task)
+        task.job = scope.launch(Dispatchers.IO) {
+            try {
+                if (item.directUrl != null) {
+                    val ext = item.directUrl.substringBefore('?').substringAfterLast('.', "jpg")
+                        .lowercase().takeIf { it in listOf("jpg", "jpeg", "png", "webp") } ?: "jpg"
+                    val out = File(downloadDir(), "${sanitize(p.title)}-${item.fileTag}.$ext")
+                    val cookieHeader = platformDefOf(p.url)?.let { def ->
+                        def.cookieUrls.firstNotNullOfOrNull {
+                            CookieManager.getInstance().getCookie(it)
+                        }
+                    }
+                    downloadDirect(item.directUrl, out, cookieHeader, { task.cancelled }) { pct, detail ->
+                        scope.launch(Dispatchers.Main) {
+                            task.progress = pct
+                            task.detail = detail
+                        }
+                    }
+                } else {
+                    val req = YoutubeDLRequest(p.url)
+                    req.addOption("-f", item.formatSelector ?: "bv*+ba/b")
+                    req.addOption(
+                        "-o",
+                        File(downloadDir(), "%(title).50s-${item.fileTag}.%(ext)s").absolutePath
+                    )
+                    req.addOption("--no-playlist")
+                    req.addOption("--newline")
+                    CookieStore.cookieFileFor(context, p.url)?.let {
+                        req.addOption("--cookies", it.absolutePath)
+                    }
+                    if (item.audioExtract) {
+                        req.addOption("-x"); req.addOption("--audio-format", "m4a")
+                    } else {
+                        req.addOption("--merge-output-format", "mp4")
+                    }
+                    YoutubeDL.getInstance().execute(req, task.processId) { pr, eta, line ->
+                        val speed = SPEED_REGEX.find(line)?.groupValues?.get(1)
+                        val etaText = ETA_REGEX.find(line)?.groupValues?.get(1)
+                            ?: if (eta > 0) fmtDur(eta) else null
+                        scope.launch(Dispatchers.Main) {
+                            if (pr >= 0) task.progress = (pr / 100f).coerceIn(0f, 1f)
+                            task.detail = listOfNotNull(
+                                if (pr >= 0) "${pr.toInt()}%" else null,
+                                speed,
+                                etaText?.let { "剩 $it" },
+                                item.sizeBytes?.let { "共 ${fmtSize(it)}" }
+                            ).joinToString(" · ").ifBlank { "下载中…" }
+                        }
                     }
                 }
+                withContext(Dispatchers.Main) {
+                    task.progress = 1f
+                    task.status = TaskStatus.DONE
+                    task.detail = "已保存到 Download/抓链接"
+                    state.filesVersion++
+                    state.showSnack("下载完成：${task.title}，去下载管理里看")
+                }
+                notifyDownload(context, p.title, true, "${task.title} 已保存到 Download/抓链接")
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
-                    status = "解析失败：${(e.message ?: e.javaClass.simpleName).take(300)}"
-                    parsing = false
-                }
-            }
-        }
-    }
-
-    fun downloadItems(chosen: List<ResItem>) {
-        val p = parsed ?: return
-        if (chosen.isEmpty()) { status = "先勾选至少一项"; return }
-        downloading = true
-        scope.launch(Dispatchers.IO) {
-            var ok = 0; var fail = 0
-            for ((idx, item) in chosen.withIndex()) {
-                try {
-                    withContext(Dispatchers.Main) {
-                        status = "下载中 ${idx + 1}/${chosen.size}：${item.kind.label} ${item.title}"
-                        progress = 0f
-                    }
-                    if (item.directUrl != null) {
-                        val ext = item.directUrl.substringBefore('?').substringAfterLast('.', "jpg")
-                            .lowercase().takeIf { it in listOf("jpg", "jpeg", "png", "webp") } ?: "jpg"
-                        val out = File(downloadDir(), "${sanitize(p.title)}-${item.fileTag}.$ext")
-                        downloadDirect(item.directUrl, out)
+                    if (task.cancelled) {
+                        task.status = TaskStatus.CANCELLED
+                        task.detail = "已取消"
+                        state.showSnack("已取消：${task.title}")
                     } else {
-                        val req = YoutubeDLRequest(p.url)
-                        req.addOption("-f", item.formatSelector ?: "bv*+ba/b")
-                        req.addOption("-o", File(downloadDir(), "%(title).50s-${item.fileTag}.%(ext)s").absolutePath)
-                        req.addOption("--no-playlist")
-                        if (item.audioExtract) {
-                            req.addOption("-x"); req.addOption("--audio-format", "m4a")
-                        } else {
-                            req.addOption("--merge-output-format", "mp4")
-                        }
-                        YoutubeDL.getInstance().execute(req, "download") { pr, _, _ ->
-                            scope.launch(Dispatchers.Main) { progress = (pr / 100f).coerceIn(0f, 1f) }
-                        }
+                        val def = platformDefOf(p.url)
+                        val loggedIn = def?.let { CookieStore.isLoggedIn(context, it) } ?: false
+                        val friendly = friendlyError(e.message, def?.label ?: "该平台", loggedIn)
+                        task.status = TaskStatus.FAILED
+                        task.detail = friendly.message
+                        state.showSnack("下载失败：${task.title}，${friendly.message}")
+                        notifyDownload(context, p.title, false, friendly.message)
                     }
-                    ok++
-                } catch (e: Exception) {
-                    fail++
-                    withContext(Dispatchers.Main) {
-                        status = "${item.title} 失败：${(e.message ?: "").take(150)}"
-                    }
+                    state.filesVersion++
                 }
-            }
-            withContext(Dispatchers.Main) {
-                downloading = false; progress = -1f
-                status = "完成：成功 $ok 项" + if (fail > 0) "，失败 $fail 项" else "，去下载管理里看"
             }
         }
     }
+    state.showSnack("已开始下载 ${chosen.size} 项，进度在下方和下载管理里看")
+}
 
-    val recognized = extractUrl(url).takeIf { it.startsWith("http") }
+@Composable
+fun TaskCard(state: AppState, task: DownloadTask) {
+    SectionCard {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(task.title, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = Ink)
+                Text(
+                    when (task.status) {
+                        TaskStatus.RUNNING -> "下载中 · ${task.detail}"
+                        TaskStatus.DONE -> "完成 · ${task.detail}"
+                        TaskStatus.FAILED -> "失败 · ${task.detail}"
+                        TaskStatus.CANCELLED -> task.detail
+                    },
+                    fontSize = 12.sp,
+                    color = if (task.status == TaskStatus.FAILED) MaterialTheme.colorScheme.error else Muted
+                )
+            }
+            if (task.status == TaskStatus.RUNNING) {
+                OutlinedButton(
+                    onClick = {
+                        task.cancelled = true
+                        runCatching { YoutubeDL.getInstance().destroyProcessById(task.processId) }
+                        task.job?.cancel()
+                    },
+                    shape = RoundedCornerShape(12.dp)
+                ) { Text("取消") }
+            } else {
+                TextButton(onClick = { state.tasks.remove(task) }) { Text("移除") }
+            }
+        }
+        if (task.status == TaskStatus.RUNNING) {
+            if (task.progress >= 0f) {
+                LinearProgressIndicator(
+                    progress = { task.progress },
+                    modifier = Modifier.fillMaxWidth().height(8.dp)
+                        .clip(RoundedCornerShape(4.dp)),
+                    color = Primary
+                )
+            } else {
+                LinearProgressIndicator(
+                    Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp)),
+                    color = Primary
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun ParseTab(state: AppState, scope: CoroutineScope) {
+    val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
+    var previewItem by remember { mutableStateOf<ResItem?>(null) }
+    val recognized = extractUrl(state.url).takeIf { it.startsWith("http") }
+    val anyDownloading = state.tasks.any { it.status == TaskStatus.RUNNING }
 
     Column(Modifier.fillMaxSize()) {
         Column(
@@ -545,96 +480,126 @@ fun ParseTab(initialUrl: String, engineReady: Boolean, engineError: String, scop
                 .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // 标题区
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text("公开媒体提取", fontSize = 24.sp, fontWeight = FontWeight.Bold, color = Ink)
-                Text(
-                    "粘贴公开分享链接，提取其中的视频、图片和音频",
-                    fontSize = 13.sp, color = Muted
-                )
+                Text("媒体提取", fontSize = 24.sp, fontWeight = FontWeight.Bold, color = Ink)
+                Text("粘贴分享链接，提取其中的视频、图片和音频", fontSize = 13.sp, color = Muted)
             }
             Box(
                 Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(InfoBg)
                     .padding(horizontal = 12.dp, vertical = 10.dp)
             ) {
                 Text(
-                    "本地解析，不经第三方服务器。仅处理无需登录、无 DRM 的公开内容。",
+                    "本地解析，不经第三方服务器。未登录能提的直接提；需要登录的内容去设置页登录对应平台，cookie 只存在本机。",
                     fontSize = 12.sp, color = Primary
                 )
             }
-            if (engineError.isNotBlank()) {
-                Text("引擎初始化失败：$engineError", color = MaterialTheme.colorScheme.error, fontSize = 13.sp)
-            } else if (!engineReady) {
-                Text("引擎初始化中…", fontSize = 13.sp, color = Muted)
+            if (state.engineError.isNotBlank()) {
+                Text("引擎初始化失败：${state.engineError}", color = MaterialTheme.colorScheme.error, fontSize = 13.sp)
+            } else if (!state.engineReady) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    CircularProgressIndicator(Modifier.size(16.dp), color = Primary, strokeWidth = 2.dp)
+                    Text("引擎初始化中…", fontSize = 13.sp, color = Muted)
+                }
             }
 
-            // 输入卡片
             SectionCard {
                 Text("分享链接", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = Ink)
                 Text("可直接粘贴包含链接的整段分享文字", fontSize = 12.sp, color = Muted)
                 OutlinedTextField(
-                    value = url, onValueChange = { url = it },
+                    value = state.url, onValueChange = { state.url = it },
                     placeholder = { Text("粘贴或输入分享文字") },
                     modifier = Modifier.fillMaxWidth(), minLines = 2,
                     shape = RoundedCornerShape(12.dp)
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     Button(
-                        onClick = { parse() },
-                        enabled = engineReady && !parsing && !downloading,
+                        onClick = { parseLink(state, context, scope) },
+                        enabled = state.engineReady && !state.parsing,
                         modifier = Modifier.weight(1f).height(48.dp),
                         shape = RoundedCornerShape(12.dp)
-                    ) { Text(if (parsing) "解析中…" else "解析链接", fontSize = 15.sp) }
+                    ) {
+                        if (state.parsing) {
+                            CircularProgressIndicator(
+                                Modifier.size(18.dp), color = Color.White, strokeWidth = 2.dp
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text("解析中…", fontSize = 15.sp)
+                        } else {
+                            Text("解析链接", fontSize = 15.sp)
+                        }
+                    }
                     OutlinedButton(
-                        onClick = { clipboard.getText()?.text?.let { url = extractUrl(it) } },
+                        onClick = { clipboard.getText()?.text?.let { state.url = extractUrl(it) } },
                         modifier = Modifier.height(48.dp),
                         shape = RoundedCornerShape(12.dp)
                     ) { Text("粘贴") }
                     OutlinedButton(
-                        onClick = { clearAll() },
-                        enabled = url.isNotBlank() || parsed != null,
+                        onClick = { state.clearInput() },
+                        enabled = state.url.isNotBlank() || state.parsed != null,
                         modifier = Modifier.height(48.dp),
                         shape = RoundedCornerShape(12.dp)
                     ) { Text("清空") }
                 }
             }
 
-            if (parsing) LinearProgressIndicator(Modifier.fillMaxWidth(), color = Primary)
-            if (status.isNotBlank()) Text(status, fontSize = 13.sp, color = Ink)
-            if (progress >= 0f) {
-                LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth(), color = Primary)
+            if (state.parsing) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    CircularProgressIndicator(Modifier.size(16.dp), color = Primary, strokeWidth = 2.dp)
+                    Text("正在解析，平台慢的时候要等十几秒…", fontSize = 13.sp, color = Muted)
+                }
+                LinearProgressIndicator(Modifier.fillMaxWidth(), color = Primary)
+            }
+            if (state.status.isNotBlank() && !state.parsing) {
+                Text(
+                    state.status, fontSize = 13.sp,
+                    color = if (state.statusIsError) MaterialTheme.colorScheme.error else Ink
+                )
+            }
+            state.failedPlatform?.let { def ->
+                Button(
+                    onClick = { state.loginPlatform = def },
+                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                    shape = RoundedCornerShape(12.dp)
+                ) { Text("去登录${def.label}再解析", fontSize = 15.sp) }
             }
 
-            // 已识别链接
-            if (recognized != null && (parsed != null || parsing)) {
+            if (state.tasks.isNotEmpty()) {
+                Text("下载任务", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Ink)
+                state.tasks.forEach { task -> TaskCard(state, task) }
+            }
+
+            if (recognized != null && (state.parsed != null || state.parsing)) {
                 SectionCard {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
                             Text("已识别链接", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = Ink)
+                            val def = platformDefOf(recognized)
+                            val loginNote = if (def != null && state.loginStates[def.key] == true)
+                                " · 已登录" else ""
                             Text(
-                                "${platformOf(recognized)} · ${domainOf(recognized)}",
+                                "${platformOf(recognized)} · ${domainOf(recognized)}$loginNote",
                                 fontSize = 12.sp, color = Muted
                             )
                         }
                         Text("✓", color = SuccessInk, fontSize = 18.sp, fontWeight = FontWeight.Bold)
                     }
                     Text(
-                        if (showFullLink) recognized else recognized.take(52) + if (recognized.length > 52) "…" else "",
+                        if (state.showFullLink) recognized
+                        else recognized.take(52) + if (recognized.length > 52) "…" else "",
                         fontSize = 12.sp, color = Muted
                     )
                     Text(
-                        if (showFullLink) "收起链接" else "查看完整链接",
+                        if (state.showFullLink) "收起链接" else "查看完整链接",
                         fontSize = 13.sp, color = Primary,
-                        modifier = Modifier.clickable { showFullLink = !showFullLink }
+                        modifier = Modifier.clickable { state.showFullLink = !state.showFullLink }
                     )
                 }
             }
 
-            parsed?.let { p ->
+            state.parsed?.let { p ->
                 val videoCount = p.items.count { it.kind == Kind.VIDEO }
                 val audioCount = p.items.count { it.kind == Kind.AUDIO }
                 val imageCount = p.items.count { it.kind == Kind.IMAGE || it.kind == Kind.COVER }
-                // 成功状态条
                 Box(
                     Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(SuccessBg)
                         .padding(horizontal = 14.dp, vertical = 12.dp)
@@ -652,7 +617,6 @@ fun ParseTab(initialUrl: String, engineReady: Boolean, engineError: String, scop
                     }
                 }
 
-                // 作品概览
                 SectionCard {
                     Text("作品概览", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = Ink)
                     Text(p.platform, fontSize = 12.sp, color = Muted)
@@ -662,14 +626,14 @@ fun ParseTab(initialUrl: String, engineReady: Boolean, engineError: String, scop
                                 .clip(RoundedCornerShape(10.dp)).background(ChipBg),
                             contentAlignment = Alignment.Center
                         ) {
-                            if (coverBmp != null) {
+                            if (state.coverBmp != null) {
                                 Image(
-                                    coverBmp!!.asImageBitmap(), contentDescription = "封面",
+                                    state.coverBmp!!.asImageBitmap(), contentDescription = "封面",
                                     modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop
                                 )
                             } else {
                                 Text(
-                                    if (coverBlack) "封面为纯色图" else "封面加载中",
+                                    if (state.coverBlack) "封面为纯色图" else "封面加载中",
                                     fontSize = 11.sp, color = Primary
                                 )
                             }
@@ -690,17 +654,16 @@ fun ParseTab(initialUrl: String, engineReady: Boolean, engineError: String, scop
                         }
                     }
                     Text(
-                        if (showDetail) "收起详情" else "查看作品详情",
+                        if (state.showDetail) "收起详情" else "查看作品详情",
                         fontSize = 13.sp, color = Primary,
-                        modifier = Modifier.clickable { showDetail = !showDetail }
+                        modifier = Modifier.clickable { state.showDetail = !state.showDetail }
                     )
-                    if (showDetail) {
+                    if (state.showDetail) {
                         Text("完整标题：${p.title}", fontSize = 12.sp, color = Muted)
                         Text("原始链接：${p.url}", fontSize = 12.sp, color = Muted)
                     }
                 }
 
-                // 可下载资源
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text("可下载资源", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Ink)
                     Text("同类资源已合并，请先选择版本再预览或下载", fontSize = 12.sp, color = Muted)
@@ -709,7 +672,7 @@ fun ParseTab(initialUrl: String, engineReady: Boolean, engineError: String, scop
                 for (kind in Kind.entries) {
                     val group = p.items.filter { it.kind == kind }
                     if (group.isEmpty()) continue
-                    val previewTarget = group.firstOrNull { it.id in selected && it.previewUrl != null }
+                    val previewTarget = group.firstOrNull { it.id in state.selected && it.previewUrl != null }
                         ?: group.firstOrNull { it.previewUrl != null }
                     SectionCard {
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -731,15 +694,18 @@ fun ParseTab(initialUrl: String, engineReady: Boolean, engineError: String, scop
                             Row(
                                 Modifier.fillMaxWidth()
                                     .clickable {
-                                        selected = if (item.id in selected) selected - item.id else selected + item.id
+                                        state.selected =
+                                            if (item.id in state.selected) state.selected - item.id
+                                            else state.selected + item.id
                                     }
                                     .padding(vertical = 4.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Checkbox(
-                                    checked = item.id in selected,
+                                    checked = item.id in state.selected,
                                     onCheckedChange = { on ->
-                                        selected = if (on) selected + item.id else selected - item.id
+                                        state.selected =
+                                            if (on) state.selected + item.id else state.selected - item.id
                                     },
                                     colors = CheckboxDefaults.colors(checkedColor = Primary)
                                 )
@@ -780,11 +746,10 @@ fun ParseTab(initialUrl: String, engineReady: Boolean, engineError: String, scop
                         }
                         Button(
                             onClick = {
-                                val chosen = group.filter { it.id in selected }
+                                val chosen = group.filter { it.id in state.selected }
                                     .ifEmpty { listOf(group.first { it.recommended || it == group.first() }) }
-                                downloadItems(chosen)
+                                startDownloads(state, context, scope, chosen)
                             },
-                            enabled = !downloading,
                             modifier = Modifier.fillMaxWidth().height(48.dp),
                             shape = RoundedCornerShape(12.dp)
                         ) {
@@ -804,20 +769,30 @@ fun ParseTab(initialUrl: String, engineReady: Boolean, engineError: String, scop
             Spacer(Modifier.height(4.dp))
         }
 
-        if (parsed != null) {
+        if (state.parsed != null) {
             Surface(color = CardBg, shadowElevation = 6.dp) {
                 Row(
                     Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    Text("已选 ${selected.size} 项", fontSize = 14.sp, color = Ink)
+                    Text("已选 ${state.selected.size} 项", fontSize = 14.sp, color = Ink)
                     Button(
-                        onClick = { downloadItems(parsed!!.items.filter { it.id in selected }) },
-                        enabled = selected.isNotEmpty() && !downloading,
+                        onClick = {
+                            startDownloads(
+                                state, context, scope,
+                                state.parsed!!.items.filter { it.id in state.selected }
+                            )
+                        },
+                        enabled = state.selected.isNotEmpty(),
                         modifier = Modifier.weight(1f).height(48.dp),
                         shape = RoundedCornerShape(12.dp)
-                    ) { Text(if (downloading) "下载中…" else "下载所选", fontSize = 15.sp) }
+                    ) {
+                        Text(
+                            if (anyDownloading) "继续下载所选" else "下载所选",
+                            fontSize = 15.sp
+                        )
+                    }
                 }
             }
         }
@@ -874,7 +849,7 @@ fun StreamPlayer(url: String, headers: Map<String, String>, audioOnly: Boolean) 
     val context = LocalContext.current
     val player = remember(url) {
         val httpFactory = DefaultHttpDataSource.Factory()
-            .setUserAgent(headers["User-Agent"] ?: "Mozilla/5.0 (Linux; Android 14)")
+            .setUserAgent(headers["User-Agent"] ?: MOBILE_UA)
             .setDefaultRequestProperties(headers)
             .setAllowCrossProtocolRedirects(true)
         ExoPlayer.Builder(context)
@@ -895,13 +870,106 @@ fun StreamPlayer(url: String, headers: Map<String, String>, audioOnly: Boolean) 
     )
 }
 
+/** 平台官方登录页（WebView）。主人自己扫码或输账号，APP 只在本机存 cookie。 */
 @Composable
-fun HistoryTab(onOpen: (File) -> Unit) {
+fun LoginScreen(state: AppState, def: PlatformDef) {
+    val context = LocalContext.current
+    var pageLoading by remember { mutableStateOf(true) }
+    var detected by remember { mutableStateOf(false) }
+    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+
+    fun saveAndClose() {
+        CookieManager.getInstance().flush()
+        val count = CookieStore.saveFromWebView(context, def)
+        state.refreshLoginStates(context)
+        val loggedIn = state.loginStates[def.key] == true
+        state.loginPlatform = null
+        state.showSnack(
+            when {
+                loggedIn -> "${def.label}登录状态已保存到本机（$count 条 cookie），再解析试试"
+                count > 0 -> "保存了 $count 条 cookie，但没检测到登录态，可能还没登录成功"
+                else -> "没拿到 cookie，确认在页面里登录成功后再保存"
+            }
+        )
+        if (loggedIn) state.failedPlatform = null
+    }
+
+    BackHandler { state.loginPlatform = null }
+
+    Column(Modifier.fillMaxSize().statusBarsPadding()) {
+        Row(
+            Modifier.fillMaxWidth().background(CardBg).padding(horizontal = 8.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            TextButton(onClick = { state.loginPlatform = null }) { Text("关闭") }
+            Column(Modifier.weight(1f)) {
+                Text("登录${def.label}", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = Ink)
+                Text(def.loginHint, fontSize = 11.sp, color = Muted)
+            }
+            Button(
+                onClick = { saveAndClose() },
+                shape = RoundedCornerShape(12.dp)
+            ) { Text("保存登录状态") }
+        }
+        if (detected) {
+            Box(
+                Modifier.fillMaxWidth().background(SuccessBg)
+                    .padding(horizontal = 14.dp, vertical = 8.dp)
+            ) {
+                Text(
+                    "检测到已登录，点右上角保存登录状态",
+                    fontSize = 13.sp, color = SuccessInk, fontWeight = FontWeight.Medium
+                )
+            }
+        }
+        if (pageLoading) LinearProgressIndicator(Modifier.fillMaxWidth(), color = Primary)
+        AndroidView(
+            factory = { ctx ->
+                WebView(ctx).apply {
+                    webViewRef = this
+                    settings.javaScriptEnabled = true
+                    settings.domStorageEnabled = true
+                    settings.userAgentString = MOBILE_UA
+                    settings.loadWithOverviewMode = true
+                    settings.useWideViewPort = true
+                    settings.setSupportZoom(true)
+                    settings.builtInZoomControls = true
+                    settings.displayZoomControls = false
+                    val cm = CookieManager.getInstance()
+                    cm.setAcceptCookie(true)
+                    cm.setAcceptThirdPartyCookies(this, true)
+                    webChromeClient = WebChromeClient()
+                    webViewClient = object : WebViewClient() {
+                        override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                            pageLoading = true
+                        }
+                        override fun onPageFinished(view: WebView?, url: String?) {
+                            pageLoading = false
+                            CookieManager.getInstance().flush()
+                            detected = CookieStore.webViewLooksLoggedIn(def)
+                        }
+                    }
+                    loadUrl(def.loginUrl)
+                }
+            },
+            modifier = Modifier.fillMaxSize()
+        )
+    }
+    DisposableEffect(Unit) {
+        onDispose { webViewRef?.destroy() }
+    }
+}
+
+@Composable
+fun HistoryTab(state: AppState) {
     val context = LocalContext.current
     var files by remember { mutableStateOf(listDownloads()) }
     var renameTarget by remember { mutableStateOf<File?>(null) }
     var deleteTarget by remember { mutableStateOf<File?>(null) }
     var msg by remember { mutableStateOf("") }
+
+    // 每次进这一页、或有任务完成时刷新文件列表
+    LaunchedEffect(state.filesVersion) { files = listDownloads() }
 
     fun share(f: File) {
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", f)
@@ -930,18 +998,30 @@ fun HistoryTab(onOpen: (File) -> Unit) {
                 "Download/抓链接 · ${files.size} 个文件",
                 fontSize = 13.sp, color = Muted, modifier = Modifier.weight(1f)
             )
-            OutlinedButton(onClick = { files = listDownloads() }, shape = RoundedCornerShape(12.dp)) {
-                Text("刷新")
-            }
+            OutlinedButton(
+                onClick = { files = listDownloads() },
+                shape = RoundedCornerShape(12.dp)
+            ) { Text("刷新") }
         }
         if (msg.isNotBlank()) Text(msg, fontSize = 13.sp, color = Ink)
-        if (files.isEmpty()) {
-            Text("还没有下载，去链接提取解析一条试试", color = Muted, fontSize = 14.sp)
-        }
         LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            if (state.tasks.isNotEmpty()) {
+                item {
+                    Text("下载任务", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = Ink)
+                }
+                items(state.tasks, key = { it.id }) { task -> TaskCard(state, task) }
+                item {
+                    Text("已下载文件", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = Ink)
+                }
+            }
+            if (files.isEmpty()) {
+                item {
+                    Text("还没有下载，去链接提取解析一条试试", color = Muted, fontSize = 14.sp)
+                }
+            }
             items(files, key = { it.absolutePath }) { f ->
                 Card(
-                    Modifier.fillMaxWidth().clickable { onOpen(f) },
+                    Modifier.fillMaxWidth().clickable { state.viewing = f },
                     shape = RoundedCornerShape(16.dp),
                     colors = CardDefaults.cardColors(containerColor = CardBg),
                     elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
@@ -959,7 +1039,8 @@ fun HistoryTab(onOpen: (File) -> Unit) {
                             )
                             Text(
                                 "${fmtSize(f.length())} · " +
-                                    SimpleDateFormat("MM-dd HH:mm", Locale.US).format(Date(f.lastModified())) +
+                                    SimpleDateFormat("MM-dd HH:mm", Locale.US)
+                                        .format(Date(f.lastModified())) +
                                     " · 点开播放",
                                 fontSize = 12.sp, color = Muted
                             )
@@ -1013,7 +1094,9 @@ fun HistoryTab(onOpen: (File) -> Unit) {
 }
 
 @Composable
-fun SettingsTab(engineReady: Boolean, engineError: String) {
+fun SettingsTab(state: AppState) {
+    val context = LocalContext.current
+    LaunchedEffect(Unit) { state.refreshLoginStates(context) }
     Column(
         Modifier.fillMaxSize().statusBarsPadding()
             .verticalScroll(rememberScrollState())
@@ -1021,6 +1104,40 @@ fun SettingsTab(engineReady: Boolean, engineError: String) {
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Text("设置", fontSize = 24.sp, fontWeight = FontWeight.Bold, color = Ink)
+
+        SectionCard {
+            Text("平台登录", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = Ink)
+            Text(
+                "登录后能提取需要登录的内容。登录在平台官方页面完成，cookie 只存在本机 APP 私有目录，只传给本机解析引擎，不上传任何服务器。退出即清除本机 cookie。",
+                fontSize = 12.sp, color = Muted
+            )
+            PLATFORMS.forEachIndexed { i, def ->
+                val loggedIn = state.loginStates[def.key] == true
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(def.label, fontSize = 15.sp, fontWeight = FontWeight.Medium, color = Ink)
+                        Text(
+                            if (loggedIn) "已登录" else "未登录",
+                            fontSize = 12.sp,
+                            color = if (loggedIn) SuccessInk else Muted
+                        )
+                    }
+                    if (loggedIn) {
+                        TextButton(onClick = {
+                            CookieStore.clear(context, def)
+                            state.refreshLoginStates(context)
+                            state.showSnack("已退出${def.label}，本机 cookie 已清除")
+                        }) { Text("退出") }
+                    }
+                    OutlinedButton(
+                        onClick = { state.loginPlatform = def },
+                        shape = RoundedCornerShape(12.dp)
+                    ) { Text(if (loggedIn) "重新登录" else "登录") }
+                }
+                if (i < PLATFORMS.lastIndex) HorizontalDivider(color = Color(0xFFECEEF5))
+            }
+        }
+
         SectionCard {
             Text("下载目录", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = Ink)
             Text(downloadDir().absolutePath, fontSize = 13.sp, color = Muted)
@@ -1029,8 +1146,8 @@ fun SettingsTab(engineReady: Boolean, engineError: String) {
             Text("解析引擎", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = Ink)
             Text(
                 when {
-                    engineReady -> "yt-dlp 已就绪，本地解析，不经第三方服务器"
-                    engineError.isNotBlank() -> "引擎初始化失败：$engineError"
+                    state.engineReady -> "yt-dlp 已就绪，本地解析，不经第三方服务器"
+                    state.engineError.isNotBlank() -> "引擎初始化失败：${state.engineError}"
                     else -> "引擎初始化中…"
                 },
                 fontSize = 13.sp, color = Muted
@@ -1039,7 +1156,7 @@ fun SettingsTab(engineReady: Boolean, engineError: String) {
         SectionCard {
             Text("关于", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = Ink)
             Text(
-                "抓链接 3.0 · 粘贴公开分享链接，提取视频、图片和音频。仅处理无需登录、无 DRM 的公开内容。",
+                "抓链接 4.0 · 粘贴分享链接，提取视频、图片和音频。未登录能提的直接提，需要登录的内容登录对应平台后提取。仅供个人保存自己有权访问的内容。",
                 fontSize = 13.sp, color = Muted
             )
         }
@@ -1065,7 +1182,10 @@ fun FileThumb(f: File) {
         contentAlignment = Alignment.Center
     ) {
         if (bmp != null) {
-            Image(bmp!!.asImageBitmap(), contentDescription = null, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+            Image(
+                bmp!!.asImageBitmap(), contentDescription = null,
+                modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop
+            )
         } else {
             Text(
                 when (f.extension.lowercase()) {
@@ -1090,7 +1210,10 @@ fun ViewerScreen(file: File, onBack: () -> Unit) {
             verticalAlignment = Alignment.CenterVertically
         ) {
             TextButton(onClick = onBack) { Text("返回") }
-            Text(file.name, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f), color = Ink)
+            Text(
+                file.name, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f), color = Ink
+            )
         }
         when (ext) {
             "jpg", "jpeg", "png", "webp" -> {
@@ -1102,7 +1225,10 @@ fun ViewerScreen(file: File, onBack: () -> Unit) {
                 }
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     bmp?.let {
-                        Image(it.asImageBitmap(), contentDescription = file.name, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+                        Image(
+                            it.asImageBitmap(), contentDescription = file.name,
+                            modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Fit
+                        )
                     } ?: Text("图片加载中…", color = Muted)
                 }
             }
@@ -1121,8 +1247,10 @@ fun ViewerScreen(file: File, onBack: () -> Unit) {
                     modifier = Modifier.fillMaxWidth().weight(1f)
                 )
             }
-            else -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text("这个格式 APP 内打不开，用分享发到其他应用打开", color = Muted)
+            else -> {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Text("这个格式 APP 里打不开，去文件管理器里打开", color = Muted)
+                }
             }
         }
     }

@@ -2,6 +2,14 @@
 
 自用安卓链接资源抓取 APP：粘贴或分享链接，先解析出链接里可下载的内容，勾选后再下载到 Download/抓链接。
 
+## 第四版（4.0）
+
+- 状态不丢：解析结果、输入链接、勾选、下载任务提到顶层常驻，切换页面回来原样；清空只清输入和解析结果，不动下载记录
+- 下载进度：每个任务实时进度条加百分比、速度、剩余时间，可取消，多任务各自显示
+- 完成提示：下载完成或失败弹提示加系统通知，点通知进下载管理
+- 平台登录提取：设置页可登录抖音、B站、小红书、X、YouTube、快手、微博、Instagram、TikTok，在平台官方页面扫码或输账号，cookie 只存本机并传给本机 yt-dlp，可一键退出清除；解析失败疑似需登录时给出引导按钮
+- 解析中加载状态、错误信息说人话
+
 ## 第三版（3.0）
 
 - 界面重做：标题加副标题、链接输入卡片、已识别链接卡、解析成功状态条、作品概览卡、资源分组卡片加推荐标记、底部导航（链接提取 / 下载管理 / 设置）；修复标题栏与状态栏重叠
@@ -30,6 +38,14 @@
 # LinkGrab
 
 Personal Android link media grabber: paste or share a link, parse what is downloadable inside it, pick items, then download to Download/抓链接.
+
+## Version 4.0
+
+- State survives tab switches: parse result, input link, selections and download tasks live at the top level; Clear only clears the input and parse result, never download history
+- Download progress: per-task progress bar with percent, speed and ETA, cancellable, multiple tasks shown separately
+- Completion alerts: in-app message plus system notification on success or failure; tapping the notification opens Downloads
+- Platform login extraction: sign in to Douyin, Bilibili, Xiaohongshu, X, YouTube, Kuaishou, Weibo, Instagram or TikTok on the platform's official page from Settings; cookies stay on-device and are passed only to the local yt-dlp, one-tap sign-out clears them; parse failures that look login-related offer a sign-in shortcut
+- Loading state while parsing, plain-language error messages
 
 ## Version 3.0
 
