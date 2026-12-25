@@ -12,9 +12,13 @@ import android.webkit.CookieManager
 import androidx.core.app.NotificationCompat
 import org.json.JSONObject
 import java.io.File
+import java.io.RandomAccessFile
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 
 fun extractUrl(text: String): String {
@@ -469,6 +473,147 @@ fun downloadDirect(
             }
         }
     }
+}
+
+/** 服务器不支持分段下载时抛这个，调用方回退 yt-dlp 单连接。 */
+class RangeUnsupportedException(message: String) : Exception(message)
+
+/**
+ * 多连接分段下载单文件直链（如 X 的 mp4）：yt-dlp 对这类文件只有单连接，
+ * 这里开多条 Range 连接并行拉，写同一个 .part 文件，最后改名。
+ * 不支持 Range 或校验不过就抛异常，调用方回退 yt-dlp，不留坏文件。
+ */
+fun downloadRanged(
+    url: String,
+    out: File,
+    headers: Map<String, String>,
+    cookieHeader: String?,
+    threads: Int,
+    isCancelled: () -> Boolean,
+    onProgress: (Float, String) -> Unit
+) {
+    fun open(range: String?): HttpURLConnection {
+        val conn = URL(url).openConnection() as HttpURLConnection
+        conn.setRequestProperty("User-Agent", headers["User-Agent"] ?: MOBILE_UA)
+        headers.forEach { (k, v) ->
+            if (!k.equals("User-Agent", ignoreCase = true)) conn.setRequestProperty(k, v)
+        }
+        if (!cookieHeader.isNullOrBlank()) conn.setRequestProperty("Cookie", cookieHeader)
+        if (range != null) conn.setRequestProperty("Range", range)
+        conn.connectTimeout = 20000; conn.readTimeout = 60000
+        conn.instanceFollowRedirects = true
+        return conn
+    }
+
+    // 先探一字节，确认支持 Range 并拿到总大小
+    val probe = open("bytes=0-0")
+    val probeCode = probe.responseCode
+    val contentRange = probe.getHeaderField("Content-Range") ?: ""
+    probe.disconnect()
+    val total = contentRange.substringAfterLast('/', "").toLongOrNull() ?: -1L
+    if (probeCode != 206 || total <= 0) {
+        throw RangeUnsupportedException("服务器不支持分段下载（HTTP $probeCode）")
+    }
+    if (isCancelled()) throw InterruptedException("已取消")
+
+    val part = File(out.parentFile, out.name + ".part")
+    part.delete()
+    RandomAccessFile(part, "rw").use { it.setLength(total) }
+
+    val nThreads = threads.coerceIn(1, 16)
+    val chunk = (total + nThreads - 1) / nThreads
+    val done = AtomicLong(0)
+    val failure = AtomicReference<Exception?>(null)
+    val start = System.currentTimeMillis()
+    val lastReport = AtomicLong(0)
+
+    fun report() {
+        val now = System.currentTimeMillis()
+        val prev = lastReport.get()
+        if (now - prev < 200 && done.get() < total) return
+        if (!lastReport.compareAndSet(prev, now)) return
+        val d = done.get()
+        val elapsed = (now - start).coerceAtLeast(1)
+        val speed = d * 1000 / elapsed
+        val eta = if (speed > 0) (total - d) / speed else 0
+        onProgress(
+            (d.toFloat() / total).coerceIn(0f, 1f),
+            "${(d * 100 / total)}% · ${fmtSize(speed)}/s · 剩 ${fmtDur(eta)} · 共 ${fmtSize(total)}"
+        )
+    }
+
+    val pool = Executors.newFixedThreadPool(nThreads)
+    try {
+        val futures = (0 until nThreads).map { i ->
+            pool.submit<Unit> {
+                val segStart = i * chunk
+                val segEnd = minOf(segStart + chunk, total) - 1
+                if (segStart > segEnd) return@submit
+                var attempt = 0
+                var segWritten = 0L
+                while (true) {
+                    try {
+                        if (isCancelled()) throw InterruptedException("已取消")
+                        val conn = open("bytes=$segStart-$segEnd")
+                        if (conn.responseCode != 206) {
+                            conn.disconnect()
+                            throw RangeUnsupportedException("分段请求被拒（HTTP ${conn.responseCode}）")
+                        }
+                        RandomAccessFile(part, "rw").use { raf ->
+                            raf.seek(segStart)
+                            conn.inputStream.use { input ->
+                                val buf = ByteArray(128 * 1024)
+                                segWritten = 0L
+                                while (true) {
+                                    if (isCancelled()) throw InterruptedException("已取消")
+                                    val n = input.read(buf)
+                                    if (n < 0) break
+                                    raf.write(buf, 0, n)
+                                    segWritten += n
+                                    done.addAndGet(n.toLong())
+                                    report()
+                                }
+                                if (segWritten != segEnd - segStart + 1) {
+                                    throw IllegalStateException("分段长度不对：$segWritten")
+                                }
+                            }
+                        }
+                        break
+                    } catch (e: InterruptedException) {
+                        failure.compareAndSet(null, e); break
+                    } catch (e: RangeUnsupportedException) {
+                        failure.compareAndSet(null, e); break
+                    } catch (e: Exception) {
+                        // 重试前把本段已计入的进度扣回，避免百分比虚高
+                        done.addAndGet(-segWritten); segWritten = 0L
+                        attempt++
+                        if (attempt >= 3 || isCancelled()) {
+                            failure.compareAndSet(null, e); break
+                        }
+                        Thread.sleep(1000L * attempt)
+                    }
+                }
+            }
+        }
+        futures.forEach { it.get() }
+    } finally {
+        pool.shutdownNow()
+    }
+
+    val err = failure.get()
+    if (err != null || isCancelled()) {
+        part.delete()
+        throw err ?: InterruptedException("已取消")
+    }
+    if (part.length() != total) {
+        part.delete()
+        throw IllegalStateException("下载大小校验不过：${part.length()} / $total")
+    }
+    out.delete()
+    if (!part.renameTo(out)) {
+        part.copyTo(out, overwrite = true); part.delete()
+    }
+    onProgress(1f, "100% · 共 ${fmtSize(total)}")
 }
 
 suspend fun loadBitmap(url: String): Bitmap? = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {

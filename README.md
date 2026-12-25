@@ -2,6 +2,13 @@
 
 自用安卓链接资源抓取 APP：粘贴或分享链接，先解析出链接里可下载的内容，勾选后再下载到 Download/抓链接。
 
+## 第五版（5.0）
+
+- 任务卡不留痕：下载完成或取消后任务卡自动消失，不再留「完成」记录占地方；失败的卡保留，显示原因，可重试或手动移除
+- 下载提速：yt-dlp 加分片并发（默认 8）、1M 缓冲、10M 分块请求、断点续传和失败重试；单文件直链（如 X 的 mp4/m4a）改走 APP 内多连接分段下载，不支持分段或直链过期自动回退 yt-dlp
+- 设置页新增下载并发选项：4 / 8 / 16 线程，默认 8
+- 底部导航换成 Material 图标；修任务标题重复（如「音频 音频」）
+
 ## 第四版（4.0）
 
 - 状态不丢：解析结果、输入链接、勾选、下载任务提到顶层常驻，切换页面回来原样；清空只清输入和解析结果，不动下载记录
@@ -38,6 +45,13 @@
 # LinkGrab
 
 Personal Android link media grabber: paste or share a link, parse what is downloadable inside it, pick items, then download to Download/抓链接.
+
+## Version 5.0
+
+- No leftover task cards: a card disappears automatically when its download finishes or is cancelled; failed cards stay with the reason shown and can be retried or removed manually
+- Faster downloads: yt-dlp now runs with concurrent fragments (8 by default), 1M buffer, 10M HTTP chunks, resume and retries; single-file direct links (such as X mp4/m4a) use in-app multi-connection ranged download, falling back to yt-dlp when ranges are unsupported or the link has expired
+- New download concurrency setting: 4 / 8 / 16 threads, default 8
+- Bottom navigation uses Material icons; fixed duplicated task titles
 
 ## Version 4.0
 

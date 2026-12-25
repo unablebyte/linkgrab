@@ -25,6 +25,10 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -109,7 +113,12 @@ class MainActivity : ComponentActivity() {
 
 enum class TaskStatus { RUNNING, DONE, FAILED, CANCELLED }
 
-class DownloadTask(val title: String, val kindLabel: String) {
+class DownloadTask(
+    val title: String,
+    val kindLabel: String,
+    val parsed: Parsed? = null,
+    val item: ResItem? = null
+) {
     val id: String = UUID.randomUUID().toString()
     val processId: String = "dl-$id"
     var progress by mutableFloatStateOf(0f) // 0..1，-1 表示未知总量
@@ -143,6 +152,8 @@ class AppState {
     var filesVersion by mutableIntStateOf(0)
     val tasks = mutableStateListOf<DownloadTask>()
     val loginStates = mutableStateMapOf<String, Boolean>()
+    /** 下载并发数：分片并发和直链多连接都用这个，默认 8。 */
+    var downloadThreads by mutableIntStateOf(8)
     var snack by mutableStateOf<Pair<Long, String>?>(null)
 
     fun showSnack(message: String) {
@@ -179,6 +190,8 @@ fun App(initialUrl: String, openTab: Int) {
 
         LaunchedEffect(Unit) {
             state.refreshLoginStates(context)
+            state.downloadThreads = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
+                .getInt("download_threads", 8).coerceIn(1, 16)
             if (initialUrl.isNotBlank()) state.url = initialUrl
             withContext(Dispatchers.IO) {
                 runCatching {
@@ -210,7 +223,7 @@ fun App(initialUrl: String, openTab: Int) {
                             val running = state.tasks.count { it.status == TaskStatus.RUNNING }
                             NavigationBarItem(
                                 selected = state.tab == 0, onClick = { state.tab = 0 },
-                                icon = { Text("链", fontSize = 15.sp, fontWeight = FontWeight.Bold) },
+                                icon = { Icon(Icons.Filled.Link, contentDescription = "链接提取") },
                                 label = { Text("链接提取") }
                             )
                             NavigationBarItem(
@@ -219,14 +232,14 @@ fun App(initialUrl: String, openTab: Int) {
                                     BadgedBox(badge = {
                                         if (running > 0) Badge { Text("$running") }
                                     }) {
-                                        Text("下", fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                                        Icon(Icons.Filled.Download, contentDescription = "下载管理")
                                     }
                                 },
                                 label = { Text("下载管理") }
                             )
                             NavigationBarItem(
                                 selected = state.tab == 2, onClick = { state.tab = 2 },
-                                icon = { Text("设", fontSize = 15.sp, fontWeight = FontWeight.Bold) },
+                                icon = { Icon(Icons.Filled.Settings, contentDescription = "设置") },
                                 label = { Text("设置") }
                             )
                         }
@@ -235,7 +248,7 @@ fun App(initialUrl: String, openTab: Int) {
                     Box(Modifier.fillMaxSize().padding(padding)) {
                         when (state.tab) {
                             0 -> ParseTab(state, scope)
-                            1 -> HistoryTab(state)
+                            1 -> HistoryTab(state, scope)
                             else -> SettingsTab(state)
                         }
                     }
@@ -323,6 +336,10 @@ private fun parseLink(state: AppState, context: Context, scope: CoroutineScope) 
 private val SPEED_REGEX = Regex("""at\s+([\d.]+\s*[KMGT]?i?B/s)""")
 private val ETA_REGEX = Regex("""ETA\s+([\d:]+)""")
 
+private fun taskTitle(item: ResItem): String =
+    if (item.title.startsWith(item.kind.label)) item.title
+    else "${item.kind.label} ${item.title}"
+
 private fun startDownloads(
     state: AppState,
     context: Context,
@@ -334,26 +351,67 @@ private fun startDownloads(
         state.showSnack("先勾选至少一项再下载")
         return
     }
-    for (item in chosen) {
-        val task = DownloadTask("${item.kind.label} ${item.title}", item.kind.label)
-        state.tasks.add(0, task)
-        task.job = scope.launch(Dispatchers.IO) {
-            try {
+    chosen.forEach { startOneDownload(state, context, scope, p, it) }
+    state.showSnack("已开始下载 ${chosen.size} 项，进度在下方和下载管理里看")
+}
+
+private fun startOneDownload(
+    state: AppState,
+    context: Context,
+    scope: CoroutineScope,
+    p: Parsed,
+    item: ResItem
+) {
+    val task = DownloadTask(taskTitle(item), item.kind.label, p, item)
+    state.tasks.add(0, task)
+    task.job = scope.launch(Dispatchers.IO) {
+        try {
+            val cookieHeader = platformDefOf(p.url)?.let { def ->
+                def.cookieUrls.firstNotNullOfOrNull {
+                    CookieManager.getInstance().getCookie(it)
+                }
+            }
+            val onProgress: (Float, String) -> Unit = { pct, detail ->
+                scope.launch(Dispatchers.Main) {
+                    task.progress = pct
+                    task.detail = detail
+                }
+            }
+            // 单文件直链（X 的 mp4/m4a 这类）yt-dlp 只有单连接，走多连接分段；
+            // 不支持分段或直链过期就回退 yt-dlp。需要合并或转码的仍走 yt-dlp。
+            val previewExt = item.previewUrl?.substringBefore('?')
+                ?.substringAfterLast('.', "")?.lowercase()
+            val singleFile = item.formatSelector?.contains('+') != true
+            val canRanged = item.directUrl == null && singleFile &&
+                !item.previewUrl.isNullOrBlank() &&
+                previewExt in listOf("mp4", "m4a", "mp3", "webm", "mov")
+            var rangedDone = false
+            if (canRanged) {
+                val outExt = if (item.kind == Kind.AUDIO) "m4a" else previewExt!!
+                val out = File(
+                    downloadDir(),
+                    "${sanitize(p.title)}-${item.fileTag}.$outExt"
+                )
+                try {
+                    downloadRanged(
+                        item.previewUrl!!, out, item.previewHeaders, cookieHeader,
+                        state.downloadThreads, { task.cancelled }, onProgress
+                    )
+                    rangedDone = true
+                } catch (e: InterruptedException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (task.cancelled) throw InterruptedException("已取消")
+                    // 直链过期或不支持分段，回退 yt-dlp 重新取流
+                    withContext(Dispatchers.Main) { task.detail = "直链不可用，换引擎下载…" }
+                }
+            }
+            if (!rangedDone) {
                 if (item.directUrl != null) {
                     val ext = item.directUrl.substringBefore('?').substringAfterLast('.', "jpg")
                         .lowercase().takeIf { it in listOf("jpg", "jpeg", "png", "webp") } ?: "jpg"
                     val out = File(downloadDir(), "${sanitize(p.title)}-${item.fileTag}.$ext")
-                    val cookieHeader = platformDefOf(p.url)?.let { def ->
-                        def.cookieUrls.firstNotNullOfOrNull {
-                            CookieManager.getInstance().getCookie(it)
-                        }
-                    }
-                    downloadDirect(item.directUrl, out, cookieHeader, { task.cancelled }) { pct, detail ->
-                        scope.launch(Dispatchers.Main) {
-                            task.progress = pct
-                            task.detail = detail
-                        }
-                    }
+                    downloadDirect(item.directUrl, out, cookieHeader, { task.cancelled }, onProgress)
                 } else {
                     val req = YoutubeDLRequest(p.url)
                     req.addOption("-f", item.formatSelector ?: "bv*+ba/b")
@@ -363,6 +421,14 @@ private fun startDownloads(
                     )
                     req.addOption("--no-playlist")
                     req.addOption("--newline")
+                    // 提速：分片并发、加大缓冲、分块请求防限速、断点续传、失败重试
+                    req.addOption("--concurrent-fragments", state.downloadThreads.toString())
+                    req.addOption("--buffer-size", "1M")
+                    req.addOption("--http-chunk-size", "10M")
+                    req.addOption("--continue")
+                    req.addOption("--retries", "10")
+                    req.addOption("--fragment-retries", "10")
+                    req.addOption("--socket-timeout", "30")
                     CookieStore.cookieFileFor(context, p.url)?.let {
                         req.addOption("--cookies", it.absolutePath)
                     }
@@ -386,39 +452,37 @@ private fun startDownloads(
                         }
                     }
                 }
-                withContext(Dispatchers.Main) {
-                    task.progress = 1f
-                    task.status = TaskStatus.DONE
-                    task.detail = "已保存到 Download/抓链接"
-                    state.filesVersion++
-                    state.showSnack("下载完成：${task.title}，去下载管理里看")
+            }
+            withContext(Dispatchers.Main) {
+                // 完成就把任务卡撤掉，不留记录占地方；文件在已下载列表里
+                state.tasks.remove(task)
+                state.filesVersion++
+                state.showSnack("下载完成：${task.title}，去下载管理里看")
+            }
+            notifyDownload(context, p.title, true, "${task.title} 已保存到 Download/抓链接")
+        } catch (e: Exception) {
+            withContext(Dispatchers.Main) {
+                if (task.cancelled) {
+                    state.tasks.remove(task)
+                    state.showSnack("已取消：${task.title}")
+                } else {
+                    val def = platformDefOf(p.url)
+                    val loggedIn = def?.let { CookieStore.isLoggedIn(context, it) } ?: false
+                    val friendly = friendlyError(e.message, def?.label ?: "该平台", loggedIn)
+                    task.status = TaskStatus.FAILED
+                    task.detail = friendly.message
+                    state.showSnack("下载失败：${task.title}，${friendly.message}")
+                    notifyDownload(context, p.title, false, friendly.message)
                 }
-                notifyDownload(context, p.title, true, "${task.title} 已保存到 Download/抓链接")
-            } catch (e: Exception) {
-                withContext(Dispatchers.Main) {
-                    if (task.cancelled) {
-                        task.status = TaskStatus.CANCELLED
-                        task.detail = "已取消"
-                        state.showSnack("已取消：${task.title}")
-                    } else {
-                        val def = platformDefOf(p.url)
-                        val loggedIn = def?.let { CookieStore.isLoggedIn(context, it) } ?: false
-                        val friendly = friendlyError(e.message, def?.label ?: "该平台", loggedIn)
-                        task.status = TaskStatus.FAILED
-                        task.detail = friendly.message
-                        state.showSnack("下载失败：${task.title}，${friendly.message}")
-                        notifyDownload(context, p.title, false, friendly.message)
-                    }
-                    state.filesVersion++
-                }
+                state.filesVersion++
             }
         }
     }
-    state.showSnack("已开始下载 ${chosen.size} 项，进度在下方和下载管理里看")
 }
 
 @Composable
-fun TaskCard(state: AppState, task: DownloadTask) {
+fun TaskCard(state: AppState, task: DownloadTask, scope: CoroutineScope) {
+    val context = LocalContext.current
     SectionCard {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
@@ -444,6 +508,16 @@ fun TaskCard(state: AppState, task: DownloadTask) {
                     shape = RoundedCornerShape(12.dp)
                 ) { Text("取消") }
             } else {
+                // 失败卡保留：可重试，也可手动移除。完成和取消的卡已自动消失，不会走到这里。
+                if (task.status == TaskStatus.FAILED && task.parsed != null && task.item != null) {
+                    OutlinedButton(
+                        onClick = {
+                            state.tasks.remove(task)
+                            startOneDownload(state, context, scope, task.parsed, task.item)
+                        },
+                        shape = RoundedCornerShape(12.dp)
+                    ) { Text("重试") }
+                }
                 TextButton(onClick = { state.tasks.remove(task) }) { Text("移除") }
             }
         }
@@ -565,7 +639,7 @@ fun ParseTab(state: AppState, scope: CoroutineScope) {
 
             if (state.tasks.isNotEmpty()) {
                 Text("下载任务", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Ink)
-                state.tasks.forEach { task -> TaskCard(state, task) }
+                state.tasks.forEach { task -> TaskCard(state, task, scope) }
             }
 
             if (recognized != null && (state.parsed != null || state.parsing)) {
@@ -961,7 +1035,7 @@ fun LoginScreen(state: AppState, def: PlatformDef) {
 }
 
 @Composable
-fun HistoryTab(state: AppState) {
+fun HistoryTab(state: AppState, scope: CoroutineScope) {
     val context = LocalContext.current
     var files by remember { mutableStateOf(listDownloads()) }
     var renameTarget by remember { mutableStateOf<File?>(null) }
@@ -1009,7 +1083,7 @@ fun HistoryTab(state: AppState) {
                 item {
                     Text("下载任务", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = Ink)
                 }
-                items(state.tasks, key = { it.id }) { task -> TaskCard(state, task) }
+                items(state.tasks, key = { it.id }) { task -> TaskCard(state, task, scope) }
                 item {
                     Text("已下载文件", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = Ink)
                 }
@@ -1139,6 +1213,28 @@ fun SettingsTab(state: AppState) {
         }
 
         SectionCard {
+            Text("下载速度", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = Ink)
+            Text(
+                "并发连接数，越大越快，网络差时调小。分片视频和单文件直链都按这个数并行下载。",
+                fontSize = 12.sp, color = Muted
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf(4, 8, 16).forEach { n ->
+                    FilterChip(
+                        selected = state.downloadThreads == n,
+                        onClick = {
+                            state.downloadThreads = n
+                            context.getSharedPreferences("settings", Context.MODE_PRIVATE)
+                                .edit().putInt("download_threads", n).apply()
+                            state.showSnack("下载并发已设为 $n")
+                        },
+                        label = { Text("$n 线程") }
+                    )
+                }
+            }
+        }
+
+        SectionCard {
             Text("下载目录", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = Ink)
             Text(downloadDir().absolutePath, fontSize = 13.sp, color = Muted)
         }
@@ -1156,7 +1252,7 @@ fun SettingsTab(state: AppState) {
         SectionCard {
             Text("关于", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = Ink)
             Text(
-                "抓链接 4.0 · 粘贴分享链接，提取视频、图片和音频。未登录能提的直接提，需要登录的内容登录对应平台后提取。仅供个人保存自己有权访问的内容。",
+                "抓链接 5.0 · 粘贴分享链接，提取视频、图片和音频。未登录能提的直接提，需要登录的内容登录对应平台后提取。仅供个人保存自己有权访问的内容。",
                 fontSize = 13.sp, color = Muted
             )
         }
